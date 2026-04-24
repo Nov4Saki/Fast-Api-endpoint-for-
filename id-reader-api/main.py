@@ -206,3 +206,130 @@ async def match_face_images(
                 pass
 
     return JSONResponse(content=result)
+
+
+@app.post("/verify-identity", tags=["Identity Verification"])
+async def verify_identity(
+    id_card_image: UploadFile = File(..., description="Image of the national ID card"),
+    person_with_id_image: UploadFile = File(..., description="Image of the person holding the ID card"),
+    threshold: float = Query(default=0.45, ge=0.0, le=1.0, description="Cosine-similarity threshold (0–1). Higher → stricter match."),
+):
+    """
+    Verify a person's identity by extracting the ID number and matching the face.
+
+    This endpoint combines OCR and face matching to verify that:
+    1. The ID card contains a valid readable ID number
+    2. The person in the photo matches the face on the ID card
+
+    **Accepts:** Two image files (JPEG, PNG, WebP, BMP, TIFF) via multipart/form-data.
+
+    **Returns:**
+    ```json
+    {
+        "success": true,
+        "is_same_person": true,
+        "id_number_arabic": "٣٠٥٠٤١١٠٢٠٣٧",
+        "id_number_english": "305041102037",
+        "similarity": 0.82,
+        "threshold": 0.45,
+        "message": "Identity verified successfully."
+    }
+    ```
+    """
+    tmp_paths: list[str] = []
+    id_card_cv2 = None
+
+    try:
+        # --- Validate content types -----------------------------------------
+        for upload in (id_card_image, person_with_id_image):
+            content_type = upload.content_type or ""
+            if content_type not in _ALLOWED_CONTENT_TYPES:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"Unsupported file type '{content_type}' for '{upload.filename}'. "
+                        f"Please upload one of: {', '.join(sorted(_ALLOWED_CONTENT_TYPES))}"
+                    ),
+                )
+
+        # --- Read ID card image for OCR -------------------------------------
+        id_card_bytes = await id_card_image.read()
+        if not id_card_bytes:
+            raise HTTPException(status_code=400, detail="ID card image is empty.")
+
+        id_card_cv2 = _bytes_to_cv2(id_card_bytes)
+        if id_card_cv2 is None:
+            raise HTTPException(
+                status_code=400,
+                detail="Could not decode the ID card image. Make sure it is a valid image file.",
+            )
+
+        # --- Run OCR on ID card ---------------------------------------------
+        ocr_result = extract_id_number(id_card_cv2)
+
+        if not ocr_result["success"]:
+            return JSONResponse(
+                status_code=422,
+                content={
+                    "success": False,
+                    "message": "Failed to extract ID number from the ID card."
+                }
+            )
+
+        # --- Prepare images for face matching -------------------------------
+        # Re-read the ID card image for saving to temp file
+        await id_card_image.seek(0)
+        id_card_bytes = await id_card_image.read()
+
+        person_bytes = await person_with_id_image.read()
+        if not person_bytes:
+            raise HTTPException(status_code=400, detail="Person with ID image is empty.")
+
+        # Write both images to temp files
+        for upload, raw in [(id_card_image, id_card_bytes), (person_with_id_image, person_bytes)]:
+            suffix = os.path.splitext(upload.filename or ".jpg")[1] or ".jpg"
+            with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
+                tmp.write(raw)
+                tmp_paths.append(tmp.name)
+
+        # --- Run face matching ----------------------------------------------
+        face_result = match_faces(tmp_paths[0], tmp_paths[1], threshold=threshold)
+
+        if not face_result["is_same_person"]:
+            return JSONResponse(
+                status_code=422,
+                content={
+                    "success": False,
+                    "is_same_person": False,
+                    "similarity": face_result["similarity"],
+                    "threshold": face_result["threshold"],
+                    "message": "Face verification failed."
+                }
+            )
+
+        # --- Success: combine OCR and face matching results ----------------
+        response = {
+            "success": True,
+            "is_same_person": True,
+            "id_number_arabic": ocr_result["id_number_arabic"],
+            "id_number_english": ocr_result["id_number_english"],
+            "similarity": face_result["similarity"],
+            "threshold": face_result["threshold"],
+            "message": "Identity verified successfully."
+        }
+
+    except HTTPException:
+        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Identity verification failed: {exc}")
+    finally:
+        # --- Clean up temporary files ---------------------------------------
+        for p in tmp_paths:
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+
+    return JSONResponse(content=response)
